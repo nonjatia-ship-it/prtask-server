@@ -15,7 +15,7 @@ if (req.url.startsWith("/health")) {
     return res.end(JSON.stringify({ ok: true }));
   }
 
-  if (req.url === "/api/services") {
+  if (req.url.startsWith("/api/services")) {
     if (!API_KEY) {
       res.writeHead(500);
       return res.end(JSON.stringify({ error: "API key not configured" }));
