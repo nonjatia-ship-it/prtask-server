@@ -3,207 +3,263 @@ const http = require("http");
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.PR_SOCIAL_API_KEY;
+const API_BASE = "https://api.pr.social/api/v1";
+const INSTAGRAM_ACCOUNT =
+  process.env.INSTAGRAM_USERNAME || "mihkwelyrfds";
 
 const server = http.createServer(async (req, res) => {
-  res.setHeader("Content-Type", "application/json");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
     return res.end();
   }
 
-  console.log("REQUEST:", req.method, req.url);
-
-  if (req.url.startsWith("/health")) {
-    res.writeHead(200);
-    return res.end(JSON.stringify({ ok: true }));
+  function send(status, data) {
+    res.writeHead(status);
+    res.end(JSON.stringify(data));
   }
 
-  if (!API_KEY && req.url.startsWith("/api/")) {
-    res.writeHead(500);
-    return res.end(JSON.stringify({ error: "API key not configured" }));
-  }
-
-  // LISTE DES SERVICES
-  if (req.url.startsWith("/api/services")) {
-    try {
-      const response = await fetch(
-        "https://api.pr.social/api/v1/services?api_token=" +
-        encodeURIComponent(API_KEY)
-      );
-
-      const data = await response.json();
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({ error: "PR.social connection failed" }));
+  async function readBody() {
+    let raw = "";
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > 1000000) {
+        throw new Error("body_too_large");
+      }
     }
+    return raw ? JSON.parse(raw) : {};
   }
-  
-  // DEMANDER UNE PUBLICATION POUR CONFIRMER INSTAGRAM
-  if (req.url.startsWith("/api/accounts/confirm") && req.method === "GET") {
-    try {
-      const response = await fetch(
-        "https://api.pr.social/api/v1/accounts/confirm?api_token=" +
-        encodeURIComponent(API_KEY) +
-        "&post=1"
-      );
 
-      const data = await response.json();
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({
-        error: "Instagram confirmation request failed"
-      }));
+  async function prSocial(path, method = "GET", body = null) {
+    if (!API_KEY) {
+      throw new Error("PR_SOCIAL_API_KEY_missing");
     }
-  }
-  
-  // LISTE DES COMPTES LIES
-  if (req.url.startsWith("/api/accounts") && req.method === "GET") {
-    try {
-      const response = await fetch(
-        "https://api.pr.social/api/v1/accounts?api_token=" +
-        encodeURIComponent(API_KEY)
-      );
 
-      const data = await response.json();
+    const url = new URL(API_BASE + path);
+    url.searchParams.set("api_token", API_KEY);
 
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
+    const options = {
+      method,
+      headers: { "Content-Type": "application/json" }
+    };
 
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({
-        error: "Accounts request failed"
-      }));
+    if (body !== null) {
+      options.body = JSON.stringify(body);
     }
-  }
-  
-  // RECHECK INSTAGRAM ACCOUNT
-  if (req.url.startsWith("/api/accounts/recheck") && req.method === "POST") {
+
+    const response = await fetch(url, options);
+    const text = await response.text();
+
+    let data;
     try {
-      const response = await fetch(
-        "https://api.pr.social/api/v1/accounts/add?api_token=" +
-        encodeURIComponent(API_KEY),
+      data = JSON.parse(text);
+    } catch {
+      data = { error: "invalid_api_response", details: text };
+    }
+
+    return data;
+  }
+
+  try {
+    const url = new URL(req.url, "http://localhost");
+    const path = url.pathname;
+
+    // HEALTH
+    if (path === "/health" && req.method === "GET") {
+      return send(200, {
+        ok: true,
+        platform: "PR Social",
+        server: "PR Task Assistant"
+      });
+    }
+
+    // SERVICES
+    if (path === "/api/services" && req.method === "GET") {
+      return send(200, await prSocial("/services"));
+    }
+
+    // LIST ACCOUNTS
+    if (path === "/api/accounts" && req.method === "GET") {
+      const params = new URLSearchParams();
+
+      params.set("platform", url.searchParams.get("platform") || "instagram");
+      params.set("page", url.searchParams.get("page") || "1");
+      params.set("limit", url.searchParams.get("limit") || "100");
+
+      return send(
+        200,
+        await prSocial("/accounts?" + params.toString())
+      );
+    }
+
+    // RECHECK / REQUEUE ACCOUNT
+    if (path === "/api/accounts/recheck" && req.method === "POST") {
+      const body = await readBody();
+      const username = body.username || INSTAGRAM_ACCOUNT;
+
+      return send(200, await prSocial(
+        "/accounts/add",
+        "POST",
         {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            platform: "instagram",
-            usernames: ["mihkwelyrfds"]
-          })
+          platform: "instagram",
+          usernames: [username]
         }
+      ));
+    }
+
+    // INSTAGRAM CONFIRMATION STATUS
+    if (path === "/api/accounts/confirm" && req.method === "GET") {
+      const params = new URLSearchParams();
+
+      params.set(
+        "usernames",
+        url.searchParams.get("username") || INSTAGRAM_ACCOUNT
       );
 
-      const data = await response.json();
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
+      if (url.searchParams.get("post") === "1") {
+        params.set("post", "1");
+      }
 
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({ error: "Account recheck failed" }));
+      return send(
+        200,
+        await prSocial("/accounts/confirm?" + params.toString())
+      );
     }
-  }
-  
-  // RECUPERER LES TACHES
-  if (req.url.startsWith("/api/orders") && req.method === "POST") {
-    try {
-      let body = "";
-      for await (const chunk of req) {
-        body += chunk;
+
+    // ACCOUNT LIMITS
+    if (path === "/api/accounts/limits" && req.method === "GET") {
+      return send(
+        200,
+        await prSocial(
+          "/accounts/limits?usernames=" +
+          encodeURIComponent(INSTAGRAM_ACCOUNT)
+        )
+      );
+    }
+
+    // BATCH ORDERS
+    // Compatible with the existing Android app.
+    if (path === "/api/orders" && req.method === "POST") {
+      const body = await readBody();
+
+      const serviceId = Number(body.service_id);
+      const count = Math.min(
+        200,
+        Math.max(1, Number(body.count) || 1)
+      );
+
+      if (!Number.isInteger(serviceId) || serviceId < 1) {
+        return send(400, { error: "invalid_service_id" });
       }
 
-      const input = JSON.parse(body || "{}");
-      const serviceId = Number(input.service_id);
-      const count = Number(input.count || 1);
-
-      if (!Number.isInteger(serviceId) || serviceId <= 0 ||
-          !Number.isInteger(count) || count < 1 || count > 200) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ error: "Invalid service_id or count" }));
-      }
-
-      const response = await fetch(
-        "https://api.pr.social/api/v1/getOrders?api_token=" +
-        encodeURIComponent(API_KEY),
+      return send(200, await prSocial(
+        "/getOrders",
+        "POST",
         {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            service_id: serviceId,
-            count: count
-          })
+          service_id: serviceId,
+          count
         }
-      );
-
-      const data = await response.json();
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
-
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({ error: "PR Social order request failed" }));
+      ));
     }
-  }
 
-  // ENVOYER LE RAPPORT DES TACHES TERMINEES
-  if (req.url.startsWith("/api/report") && req.method === "POST") {
-    try {
-      let body = "";
-      for await (const chunk of req) {
-        body += chunk;
+    // SINGLE ORDER
+    if (path === "/api/order/single" && req.method === "POST") {
+      const body = await readBody();
+
+      const serviceId = Number(body.service_id);
+      const account = body.account_identity || INSTAGRAM_ACCOUNT;
+
+      if (!Number.isInteger(serviceId) || serviceId < 1) {
+        return send(400, { error: "invalid_service_id" });
       }
 
-      const input = JSON.parse(body || "{}");
+      const params = new URLSearchParams({
+        service_id: String(serviceId),
+        account_identity: account
+      });
 
-      if (!Array.isArray(input.reports) ||
-          input.reports.length < 1 ||
-          input.reports.length > 500) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ error: "Invalid reports" }));
-      }
-
-      const valid = input.reports.every(item =>
-        Number.isInteger(Number(item.order_id)) &&
-        typeof item.account === "string" &&
-        item.account.trim().length > 0
+      return send(
+        200,
+        await prSocial("/getOrder?" + params.toString())
       );
-
-      if (!valid) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ error: "Invalid report item" }));
-      }
-
-      const response = await fetch(
-        "https://api.pr.social/api/v1/report?api_token=" +
-        encodeURIComponent(API_KEY),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reports: input.reports })
-        }
-      );
-
-      const data = await response.json();
-      res.writeHead(response.ok ? 200 : 502);
-      return res.end(JSON.stringify(data));
-
-    } catch (error) {
-      res.writeHead(502);
-      return res.end(JSON.stringify({ error: "Report request failed" }));
     }
-  }
 
-  res.writeHead(404);
-  res.end(JSON.stringify({ error: "Not found" }));
+    // CHECK SINGLE ORDER
+    if (path === "/api/check" && req.method === "POST") {
+      const body = await readBody();
+
+      const orderId = Number(body.order_id);
+      const account = body.account_identity || INSTAGRAM_ACCOUNT;
+
+      if (!Number.isInteger(orderId) || orderId < 1) {
+        return send(400, { error: "invalid_order_id" });
+      }
+
+      const params = new URLSearchParams({
+        order_id: String(orderId),
+        account_identity: account
+      });
+
+      return send(
+        200,
+        await prSocial("/check?" + params.toString())
+      );
+    }
+
+    // REPORT BATCH
+    if (path === "/api/report" && req.method === "POST") {
+      const body = await readBody();
+
+      if (!Array.isArray(body.reports) || body.reports.length === 0) {
+        return send(400, { error: "reports_required" });
+      }
+
+      return send(
+        200,
+        await prSocial("/report", "POST", {
+          reports: body.reports
+        })
+      );
+    }
+
+    // IGNORE AN ORDER
+    if (path === "/api/ignore" && req.method === "POST") {
+      const body = await readBody();
+
+      const orderId = Number(body.order_id);
+      const account = body.account_identity || INSTAGRAM_ACCOUNT;
+
+      if (!Number.isInteger(orderId) || orderId < 1) {
+        return send(400, { error: "invalid_order_id" });
+      }
+
+      const params = new URLSearchParams({
+        order_id: String(orderId),
+        account_identity: account
+      });
+
+      return send(
+        200,
+        await prSocial("/ignore?" + params.toString())
+      );
+    }
+
+    return send(404, { error: "not_found", path });
+
+  } catch (error) {
+    console.error("SERVER ERROR:", error);
+
+    return send(500, {
+      error: "server_error",
+      message: error.message
+    });
+  }
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("PRTask server running on port " + PORT);
+server.listen(PORT, () => {
+  console.log("PR Task Assistant server running on port " + PORT);
 });
