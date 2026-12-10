@@ -65,6 +65,32 @@ const server = http.createServer(async (req, res) => {
     }
   }
   
+  // RECHECK INSTAGRAM ACCOUNT
+  if (req.url.startsWith("/api/accounts/recheck") && req.method === "POST") {
+    try {
+      const response = await fetch(
+        "https://api.pr.social/api/v1/accounts/add?api_token=" +
+        encodeURIComponent(API_KEY),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform: "instagram",
+            usernames: ["mihkwelyrfds"]
+          })
+        }
+      );
+
+      const data = await response.json();
+      res.writeHead(response.ok ? 200 : 502);
+      return res.end(JSON.stringify(data));
+
+    } catch (error) {
+      res.writeHead(502);
+      return res.end(JSON.stringify({ error: "Account recheck failed" }));
+    }
+  }
+  
   // RECUPERER LES TACHES
   if (req.url.startsWith("/api/orders") && req.method === "POST") {
     try {
