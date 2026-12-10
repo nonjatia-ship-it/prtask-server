@@ -8,7 +8,9 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Access-Control-Allow-Origin", "*");
 
-  if (req.url === "/health") {
+  console.log("REQUEST:", req.method, req.url);
+
+if (req.url.startsWith("/health")) {
     res.writeHead(200);
     return res.end(JSON.stringify({ ok: true }));
   }
