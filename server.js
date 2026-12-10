@@ -44,6 +44,26 @@ const server = http.createServer(async (req, res) => {
     }
   }
   
+  // DEMANDER UNE PUBLICATION POUR CONFIRMER INSTAGRAM
+  if (req.url.startsWith("/api/accounts/confirm") && req.method === "GET") {
+    try {
+      const response = await fetch(
+        "https://api.pr.social/api/v1/accounts/confirm?api_token=" +
+        encodeURIComponent(API_KEY) +
+        "&post=1"
+      );
+
+      const data = await response.json();
+      res.writeHead(response.ok ? 200 : 502);
+      return res.end(JSON.stringify(data));
+    } catch (error) {
+      res.writeHead(502);
+      return res.end(JSON.stringify({
+        error: "Instagram confirmation request failed"
+      }));
+    }
+  }
+  
   // LISTE DES COMPTES LIES
   if (req.url.startsWith("/api/accounts") && req.method === "GET") {
     try {
