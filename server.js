@@ -43,7 +43,28 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ error: "PR.social connection failed" }));
     }
   }
+  
+  // LISTE DES COMPTES LIES
+  if (req.url.startsWith("/api/accounts") && req.method === "GET") {
+    try {
+      const response = await fetch(
+        "https://api.pr.social/api/v1/accounts?api_token=" +
+        encodeURIComponent(API_KEY)
+      );
 
+      const data = await response.json();
+
+      res.writeHead(response.ok ? 200 : 502);
+      return res.end(JSON.stringify(data));
+
+    } catch (error) {
+      res.writeHead(502);
+      return res.end(JSON.stringify({
+        error: "Accounts request failed"
+      }));
+    }
+  }
+  
   // RECUPERER LES TACHES
   if (req.url.startsWith("/api/orders") && req.method === "POST") {
     try {
