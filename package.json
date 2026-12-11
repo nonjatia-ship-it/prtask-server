@@ -1,10 +1,14 @@
+
 {
   "name": "prtask-server",
-  "version": "1.0.0",
-  "description": "PR Social API connection",
+  "version": "1.1.0",
+  "description": "PR Task Assistant with PostgreSQL history",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
+  },
+  "dependencies": {
+    "pg": "^8.16.3"
   },
   "engines": {
     "node": ">=18"
