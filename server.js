@@ -4,11 +4,13 @@ const http = require("http");
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.PR_SOCIAL_API_KEY;
 const API_BASE = "https://api.pr.social/api/v1";
+
 const INSTAGRAM_ACCOUNT =
   process.env.INSTAGRAM_USERNAME || "mihkwelyrfds";
 
 const server = http.createServer(async (req, res) => {
   console.log("REQUEST:", req.method, req.url);
+
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -26,15 +28,19 @@ const server = http.createServer(async (req, res) => {
 
   async function readBody() {
     let raw = "";
+
     for await (const chunk of req) {
       raw += chunk;
+
       if (raw.length > 1000000) {
         throw new Error("body_too_large");
       }
     }
+
     return raw ? JSON.parse(raw) : {};
   }
 
+  // PR SOCIAL API CONNECTION + DIAGNOSTIC LOGS
   async function prSocial(path, method = "GET", body = null) {
     if (!API_KEY) {
       throw new Error("PR_SOCIAL_API_KEY_missing");
@@ -45,22 +51,33 @@ const server = http.createServer(async (req, res) => {
 
     const options = {
       method,
-      headers: { "Content-Type": "application/json" }
+      headers: {
+        "Content-Type": "application/json"
+      }
     };
 
     if (body !== null) {
       options.body = JSON.stringify(body);
     }
 
+    console.log("PR SOCIAL REQUEST:", method, path);
+
     const response = await fetch(url, options);
-    const text = await response.text();
+    const responseText = await response.text();
 
     let data;
+
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: "invalid_api_response", details: text };
+      data = JSON.parse(responseText);
+    } catch (e) {
+      data = {
+        error: "invalid_api_response",
+        details: responseText
+      };
     }
+
+    console.log("PR SOCIAL STATUS:", response.status);
+    console.log("PR SOCIAL RESPONSE:", JSON.stringify(data));
 
     return data;
   }
@@ -87,7 +104,11 @@ const server = http.createServer(async (req, res) => {
     if (path === "/api/accounts" && req.method === "GET") {
       const params = new URLSearchParams();
 
-      params.set("platform", url.searchParams.get("platform") || "instagram");
+      params.set(
+        "platform",
+        url.searchParams.get("platform") || "instagram"
+      );
+
       params.set("page", url.searchParams.get("page") || "1");
       params.set("limit", url.searchParams.get("limit") || "100");
 
@@ -97,19 +118,18 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // RECHECK / REQUEUE ACCOUNT
+    // RECHECK ACCOUNT
     if (path === "/api/accounts/recheck" && req.method === "POST") {
       const body = await readBody();
       const username = body.username || INSTAGRAM_ACCOUNT;
 
-      return send(200, await prSocial(
-        "/accounts/add",
-        "POST",
-        {
+      return send(
+        200,
+        await prSocial("/accounts/add", "POST", {
           platform: "instagram",
           usernames: [username]
-        }
-      ));
+        })
+      );
     }
 
     // INSTAGRAM CONFIRMATION STATUS
@@ -143,28 +163,29 @@ const server = http.createServer(async (req, res) => {
     }
 
     // BATCH ORDERS
-    // Compatible with the existing Android app.
     if (path === "/api/orders" && req.method === "POST") {
       const body = await readBody();
 
       const serviceId = Number(body.service_id);
+
       const count = Math.min(
         200,
         Math.max(1, Number(body.count) || 1)
       );
 
       if (!Number.isInteger(serviceId) || serviceId < 1) {
-        return send(400, { error: "invalid_service_id" });
+        return send(400, {
+          error: "invalid_service_id"
+        });
       }
 
-      return send(200, await prSocial(
-        "/getOrders",
-        "POST",
-        {
+      return send(
+        200,
+        await prSocial("/getOrders", "POST", {
           service_id: serviceId,
-          count
-        }
-      ));
+          count: count
+        })
+      );
     }
 
     // SINGLE ORDER
@@ -175,7 +196,9 @@ const server = http.createServer(async (req, res) => {
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
       if (!Number.isInteger(serviceId) || serviceId < 1) {
-        return send(400, { error: "invalid_service_id" });
+        return send(400, {
+          error: "invalid_service_id"
+        });
       }
 
       const params = new URLSearchParams({
@@ -197,7 +220,9 @@ const server = http.createServer(async (req, res) => {
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
       if (!Number.isInteger(orderId) || orderId < 1) {
-        return send(400, { error: "invalid_order_id" });
+        return send(400, {
+          error: "invalid_order_id"
+        });
       }
 
       const params = new URLSearchParams({
@@ -216,7 +241,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody();
 
       if (!Array.isArray(body.reports) || body.reports.length === 0) {
-        return send(400, { error: "reports_required" });
+        return send(400, {
+          error: "reports_required"
+        });
       }
 
       return send(
@@ -227,7 +254,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // IGNORE AN ORDER
+    // IGNORE ORDER
     if (path === "/api/ignore" && req.method === "POST") {
       const body = await readBody();
 
@@ -235,7 +262,9 @@ const server = http.createServer(async (req, res) => {
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
       if (!Number.isInteger(orderId) || orderId < 1) {
-        return send(400, { error: "invalid_order_id" });
+        return send(400, {
+          error: "invalid_order_id"
+        });
       }
 
       const params = new URLSearchParams({
@@ -249,7 +278,11 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    return send(404, { error: "not_found", path });
+    // UNKNOWN ROUTE
+    return send(404, {
+      error: "not_found",
+      path: path
+    });
 
   } catch (error) {
     console.error("SERVER ERROR:", error);
@@ -262,5 +295,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log("PR Task Assistant server running on port " + PORT);
+  console.log(
+    "PR Task Assistant server running on port " + PORT
+  );
 });
