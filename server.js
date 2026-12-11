@@ -1,5 +1,6 @@
 
 const http = require("http");
+const { Pool } = require("pg");
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.PR_SOCIAL_API_KEY;
@@ -8,6 +9,307 @@ const API_BASE = "https://api.pr.social/api/v1";
 const INSTAGRAM_ACCOUNT =
   process.env.INSTAGRAM_USERNAME || "mihkwelyrfds";
 
+// POSTGRESQL CONNECTION
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL is missing");
+  process.exit(1);
+}
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+});
+
+// CREATE DATABASE TABLES
+async function initDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS tasks (
+      order_id TEXT PRIMARY KEY,
+      service_id INTEGER,
+      account_identity TEXT,
+      reward NUMERIC(18,8) DEFAULT 0,
+      status TEXT DEFAULT 'received',
+      raw_data JSONB,
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS gains (
+      id BIGSERIAL PRIMARY KEY,
+      order_id TEXT UNIQUE NOT NULL,
+      amount NUMERIC(18,8) NOT NULL,
+      source TEXT DEFAULT 'PR Social',
+      earned_at TIMESTAMPTZ DEFAULT NOW()
+    )
+  `);
+
+  console.log("POSTGRESQL TABLES READY");
+}
+
+// PR SOCIAL API
+async function prSocial(path, method = "GET", body = null) {
+  if (!API_KEY) {
+    throw new Error("PR_SOCIAL_API_KEY_missing");
+  }
+
+  const url = new URL(API_BASE + path);
+  url.searchParams.set("api_token", API_KEY);
+
+  const options = {
+    method,
+    headers: {
+      "Content-Type": "application/json"
+    }
+  };
+
+  if (body !== null) {
+    options.body = JSON.stringify(body);
+  }
+
+  console.log("PR SOCIAL REQUEST:", method, path);
+
+  const response = await fetch(url, options);
+  const responseText = await response.text();
+
+  let data;
+
+  try {
+    data = JSON.parse(responseText);
+  } catch (error) {
+    data = {
+      error: "invalid_api_response",
+      details: responseText
+    };
+  }
+
+  console.log("PR SOCIAL STATUS:", response.status);
+  console.log("PR SOCIAL RESPONSE:", JSON.stringify(data));
+
+  return data;
+}
+
+// HTTP HELPERS
+function send(res, status, data) {
+  res.writeHead(status);
+  res.end(JSON.stringify(data));
+}
+
+async function readBody(req) {
+  let raw = "";
+
+  for await (const chunk of req) {
+    raw += chunk;
+
+    if (raw.length > 1000000) {
+      throw new Error("body_too_large");
+    }
+  }
+
+  return raw ? JSON.parse(raw) : {};
+}
+
+function validId(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0;
+}
+
+// FIND ORDERS IN DIFFERENT API RESPONSE FORMATS
+function extractOrders(data) {
+  const found = [];
+  const visited = new Set();
+
+  function walk(value) {
+    if (!value || typeof value !== "object") return;
+    if (visited.has(value)) return;
+
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+      return;
+    }
+
+    const orderId =
+      value.order_id ??
+      value.orderId ??
+      value.task_id ??
+      value.taskId;
+
+    if (orderId !== undefined && orderId !== null) {
+      found.push(value);
+    }
+
+    for (const key of Object.keys(value)) {
+      if (typeof value[key] === "object" && value[key] !== null) {
+        walk(value[key]);
+      }
+    }
+  }
+
+  walk(data);
+
+  const unique = new Map();
+
+  for (const order of found) {
+    const id = String(
+      order.order_id ??
+      order.orderId ??
+      order.task_id ??
+      order.taskId
+    );
+
+    unique.set(id, order);
+  }
+
+  return Array.from(unique.values());
+}
+
+function getReward(order) {
+  const value =
+    order.reward ??
+    order.amount ??
+    order.price ??
+    0;
+
+  const number = Number(value);
+
+  return Number.isFinite(number) && number > 0
+    ? number
+    : 0;
+}
+
+// SAVE TASKS
+async function saveOrders(data, serviceId, account) {
+  const orders = extractOrders(data);
+
+  for (const order of orders) {
+    const orderId = String(
+      order.order_id ??
+      order.orderId ??
+      order.task_id ??
+      order.taskId
+    );
+
+    await pool.query(
+      `
+      INSERT INTO tasks (
+        order_id,
+        service_id,
+        account_identity,
+        reward,
+        raw_data
+      )
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (order_id)
+      DO UPDATE SET
+        service_id = COALESCE(EXCLUDED.service_id, tasks.service_id),
+        account_identity = COALESCE(EXCLUDED.account_identity, tasks.account_identity),
+        reward = CASE
+          WHEN EXCLUDED.reward > 0 THEN EXCLUDED.reward
+          ELSE tasks.reward
+        END,
+        raw_data = EXCLUDED.raw_data,
+        updated_at = NOW()
+      `,
+      [
+        orderId,
+        serviceId,
+        account,
+        getReward(order),
+        JSON.stringify(order)
+      ]
+    );
+  }
+
+  console.log("TASKS SAVED:", orders.length);
+
+  return orders.length;
+}
+
+// UPDATE TASK STATUS
+async function updateTaskStatus(orderId, status) {
+  await pool.query(
+    `
+    UPDATE tasks
+    SET status = $1, updated_at = NOW()
+    WHERE order_id = $2
+    `,
+    [status, String(orderId)]
+  );
+}
+
+// RECORD A GAIN ONLY WHEN COMPLETION IS CONFIRMED
+async function recordGain(orderId) {
+  const result = await pool.query(
+    `
+    SELECT reward
+    FROM tasks
+    WHERE order_id = $1
+    `,
+    [String(orderId)]
+  );
+
+  if (result.rows.length === 0) return false;
+
+  const amount = Number(result.rows[0].reward);
+
+  // Do not invent a gain if the actual reward is unknown.
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return false;
+  }
+
+  const inserted = await pool.query(
+    `
+    INSERT INTO gains (order_id, amount)
+    VALUES ($1, $2)
+    ON CONFLICT (order_id) DO NOTHING
+    RETURNING id
+    `,
+    [String(orderId), amount]
+  );
+
+  return inserted.rowCount > 0;
+}
+
+function findStatus(data) {
+  if (!data || typeof data !== "object") return "";
+
+  if (typeof data.status === "string") return data.status;
+  if (typeof data.state === "string") return data.state;
+
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      const status = findStatus(item);
+      if (status) return status;
+    }
+  } else {
+    for (const key of Object.keys(data)) {
+      if (data[key] && typeof data[key] === "object") {
+        const status = findStatus(data[key]);
+        if (status) return status;
+      }
+    }
+  }
+
+  return "";
+}
+
+function isCompleted(status) {
+  return [
+    "completed",
+    "success",
+    "approved",
+    "done",
+    "finished"
+  ].includes(String(status).toLowerCase());
+}
+
+// SERVER
 const server = http.createServer(async (req, res) => {
   console.log("REQUEST:", req.method, req.url);
 
@@ -21,83 +323,26 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  function send(status, data) {
-    res.writeHead(status);
-    res.end(JSON.stringify(data));
-  }
-
-  async function readBody() {
-    let raw = "";
-
-    for await (const chunk of req) {
-      raw += chunk;
-
-      if (raw.length > 1000000) {
-        throw new Error("body_too_large");
-      }
-    }
-
-    return raw ? JSON.parse(raw) : {};
-  }
-
-  // PR SOCIAL API CONNECTION + DIAGNOSTIC LOGS
-  async function prSocial(path, method = "GET", body = null) {
-    if (!API_KEY) {
-      throw new Error("PR_SOCIAL_API_KEY_missing");
-    }
-
-    const url = new URL(API_BASE + path);
-    url.searchParams.set("api_token", API_KEY);
-
-    const options = {
-      method,
-      headers: {
-        "Content-Type": "application/json"
-      }
-    };
-
-    if (body !== null) {
-      options.body = JSON.stringify(body);
-    }
-
-    console.log("PR SOCIAL REQUEST:", method, path);
-
-    const response = await fetch(url, options);
-    const responseText = await response.text();
-
-    let data;
-
-    try {
-      data = JSON.parse(responseText);
-    } catch (e) {
-      data = {
-        error: "invalid_api_response",
-        details: responseText
-      };
-    }
-
-    console.log("PR SOCIAL STATUS:", response.status);
-    console.log("PR SOCIAL RESPONSE:", JSON.stringify(data));
-
-    return data;
-  }
-
   try {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
 
     // HEALTH
     if (path === "/health" && req.method === "GET") {
-      return send(200, {
+      const db = await pool.query("SELECT NOW() AS database_time");
+
+      return send(res, 200, {
         ok: true,
         platform: "PR Social",
-        server: "PR Task Assistant"
+        server: "PR Task Assistant",
+        database: "connected",
+        database_time: db.rows[0].database_time
       });
     }
 
     // SERVICES
     if (path === "/api/services" && req.method === "GET") {
-      return send(200, await prSocial("/services"));
+      return send(res, 200, await prSocial("/services"));
     }
 
     // LIST ACCOUNTS
@@ -113,6 +358,7 @@ const server = http.createServer(async (req, res) => {
       params.set("limit", url.searchParams.get("limit") || "100");
 
       return send(
+        res,
         200,
         await prSocial("/accounts?" + params.toString())
       );
@@ -120,10 +366,11 @@ const server = http.createServer(async (req, res) => {
 
     // RECHECK ACCOUNT
     if (path === "/api/accounts/recheck" && req.method === "POST") {
-      const body = await readBody();
+      const body = await readBody(req);
       const username = body.username || INSTAGRAM_ACCOUNT;
 
       return send(
+        res,
         200,
         await prSocial("/accounts/add", "POST", {
           platform: "instagram",
@@ -132,7 +379,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
 
-    // INSTAGRAM CONFIRMATION STATUS
+    // CONFIRMATION STATUS
     if (path === "/api/accounts/confirm" && req.method === "GET") {
       const params = new URLSearchParams();
 
@@ -146,6 +393,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       return send(
+        res,
         200,
         await prSocial("/accounts/confirm?" + params.toString())
       );
@@ -154,6 +402,7 @@ const server = http.createServer(async (req, res) => {
     // ACCOUNT LIMITS
     if (path === "/api/accounts/limits" && req.method === "GET") {
       return send(
+        res,
         200,
         await prSocial(
           "/accounts/limits?usernames=" +
@@ -164,8 +413,7 @@ const server = http.createServer(async (req, res) => {
 
     // BATCH ORDERS
     if (path === "/api/orders" && req.method === "POST") {
-      const body = await readBody();
-
+      const body = await readBody(req);
       const serviceId = Number(body.service_id);
 
       const count = Math.min(
@@ -173,32 +421,28 @@ const server = http.createServer(async (req, res) => {
         Math.max(1, Number(body.count) || 1)
       );
 
-      if (!Number.isInteger(serviceId) || serviceId < 1) {
-        return send(400, {
-          error: "invalid_service_id"
-        });
+      if (!validId(serviceId)) {
+        return send(res, 400, { error: "invalid_service_id" });
       }
 
-      return send(
-        200,
-        await prSocial("/getOrders", "POST", {
-          service_id: serviceId,
-          count: count
-        })
-      );
+      const data = await prSocial("/getOrders", "POST", {
+        service_id: serviceId,
+        count
+      });
+
+      await saveOrders(data, serviceId, INSTAGRAM_ACCOUNT);
+
+      return send(res, 200, data);
     }
 
     // SINGLE ORDER
     if (path === "/api/order/single" && req.method === "POST") {
-      const body = await readBody();
-
+      const body = await readBody(req);
       const serviceId = Number(body.service_id);
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
-      if (!Number.isInteger(serviceId) || serviceId < 1) {
-        return send(400, {
-          error: "invalid_service_id"
-        });
+      if (!validId(serviceId)) {
+        return send(res, 400, { error: "invalid_service_id" });
       }
 
       const params = new URLSearchParams({
@@ -206,23 +450,21 @@ const server = http.createServer(async (req, res) => {
         account_identity: account
       });
 
-      return send(
-        200,
-        await prSocial("/getOrder?" + params.toString())
-      );
+      const data = await prSocial("/getOrder?" + params.toString());
+
+      await saveOrders(data, serviceId, account);
+
+      return send(res, 200, data);
     }
 
     // CHECK SINGLE ORDER
     if (path === "/api/check" && req.method === "POST") {
-      const body = await readBody();
-
-      const orderId = Number(body.order_id);
+      const body = await readBody(req);
+      const orderId = body.order_id;
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
-      if (!Number.isInteger(orderId) || orderId < 1) {
-        return send(400, {
-          error: "invalid_order_id"
-        });
+      if (!orderId) {
+        return send(res, 400, { error: "invalid_order_id" });
       }
 
       const params = new URLSearchParams({
@@ -230,41 +472,51 @@ const server = http.createServer(async (req, res) => {
         account_identity: account
       });
 
-      return send(
-        200,
-        await prSocial("/check?" + params.toString())
-      );
+      const data = await prSocial("/check?" + params.toString());
+      const status = findStatus(data);
+
+      if (status) {
+        await updateTaskStatus(orderId, status);
+
+        if (isCompleted(status)) {
+          await recordGain(orderId);
+        }
+      }
+
+      return send(res, 200, data);
     }
 
     // REPORT BATCH
     if (path === "/api/report" && req.method === "POST") {
-      const body = await readBody();
+      const body = await readBody(req);
 
       if (!Array.isArray(body.reports) || body.reports.length === 0) {
-        return send(400, {
-          error: "reports_required"
-        });
+        return send(res, 400, { error: "reports_required" });
       }
 
-      return send(
-        200,
-        await prSocial("/report", "POST", {
-          reports: body.reports
-        })
-      );
+      const data = await prSocial("/report", "POST", {
+        reports: body.reports
+      });
+
+      for (const report of body.reports) {
+        const orderId = report.order_id ?? report.orderId;
+
+        if (orderId !== undefined && orderId !== null) {
+          await updateTaskStatus(orderId, "reported");
+        }
+      }
+
+      return send(res, 200, data);
     }
 
     // IGNORE ORDER
     if (path === "/api/ignore" && req.method === "POST") {
-      const body = await readBody();
-
-      const orderId = Number(body.order_id);
+      const body = await readBody(req);
+      const orderId = body.order_id;
       const account = body.account_identity || INSTAGRAM_ACCOUNT;
 
-      if (!Number.isInteger(orderId) || orderId < 1) {
-        return send(400, {
-          error: "invalid_order_id"
-        });
+      if (!orderId) {
+        return send(res, 400, { error: "invalid_order_id" });
       }
 
       const params = new URLSearchParams({
@@ -272,30 +524,111 @@ const server = http.createServer(async (req, res) => {
         account_identity: account
       });
 
-      return send(
+      const data = await prSocial("/ignore?" + params.toString());
+
+      await updateTaskStatus(orderId, "ignored");
+
+      return send(res, 200, data);
+    }
+
+    // TASK HISTORY
+    if (path === "/api/history/tasks" && req.method === "GET") {
+      const limit = Math.min(
         200,
-        await prSocial("/ignore?" + params.toString())
+        Math.max(1, Number(url.searchParams.get("limit")) || 50)
       );
+
+      const result = await pool.query(
+        `
+        SELECT order_id, service_id, account_identity,
+               reward, status, created_at, updated_at
+        FROM tasks
+        ORDER BY created_at DESC
+        LIMIT $1
+        `,
+        [limit]
+      );
+
+      return send(res, 200, {
+        ok: true,
+        total: result.rowCount,
+        tasks: result.rows
+      });
+    }
+
+    // GAINS HISTORY
+    if (path === "/api/history/gains" && req.method === "GET") {
+      const limit = Math.min(
+        200,
+        Math.max(1, Number(url.searchParams.get("limit")) || 50)
+      );
+
+      const result = await pool.query(
+        `
+        SELECT order_id, amount, source, earned_at
+        FROM gains
+        ORDER BY earned_at DESC
+        LIMIT $1
+        `,
+        [limit]
+      );
+
+      return send(res, 200, {
+        ok: true,
+        total: result.rowCount,
+        gains: result.rows
+      });
+    }
+
+    // HISTORY STATISTICS
+    if (path === "/api/history/stats" && req.method === "GET") {
+      const result = await pool.query(`
+        SELECT
+          (SELECT COUNT(*) FROM tasks) AS total_tasks,
+          (SELECT COUNT(*) FROM gains) AS completed_tasks,
+          (SELECT COALESCE(SUM(amount), 0) FROM gains) AS total_gains
+      `);
+
+      return send(res, 200, {
+        ok: true,
+        stats: result.rows[0]
+      });
     }
 
     // UNKNOWN ROUTE
-    return send(404, {
+    return send(res, 404, {
       error: "not_found",
-      path: path
+      path
     });
 
   } catch (error) {
     console.error("SERVER ERROR:", error);
 
-    return send(500, {
+    return send(res, 500, {
       error: "server_error",
       message: error.message
     });
   }
 });
 
-server.listen(PORT, () => {
-  console.log(
-    "PR Task Assistant server running on port " + PORT
-  );
+// START SERVER AFTER DATABASE INITIALIZATION
+initDatabase()
+  .then(() => {
+    server.listen(PORT, () => {
+      console.log(
+        "PR Task Assistant server running on port " + PORT
+      );
+    });
+  })
+  .catch(error => {
+    console.error("DATABASE INITIALIZATION FAILED:", error);
+    process.exit(1);
+  });
+
+process.on("SIGTERM", async () => {
+  console.log("Closing server...");
+  server.close(async () => {
+    await pool.end();
+    process.exit(0);
+  });
 });
