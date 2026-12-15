@@ -74,6 +74,12 @@ async function initDatabase() {
     )
   `);
 
+  // Migrate existing gains tables created by older backend versions.
+  await pool.query(`
+    ALTER TABLE gains
+    ADD COLUMN IF NOT EXISTS account_identity TEXT
+  `);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS managed_accounts (
       id SERIAL PRIMARY KEY,
@@ -970,7 +976,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-// STATISTICS
+    // STATISTICS
     if (
       req.method === 'GET' &&
       path === '/api/history/stats'
@@ -1111,4 +1117,4 @@ initDatabase()
 
     process.exit(1);
   });
- 
+      
