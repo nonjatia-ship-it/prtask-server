@@ -80,6 +80,16 @@ async function initDatabase() {
     ADD COLUMN IF NOT EXISTS account_identity TEXT
   `);
 
+  // Older databases may have a gains table without the reward column.
+  await pool.query(`
+    ALTER TABLE gains
+    ADD COLUMN IF NOT EXISTS reward NUMERIC DEFAULT 0
+  `);
+
+  await pool.query(`
+    UPDATE gains SET reward = 0 WHERE reward IS NULL
+  `);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS managed_accounts (
       id SERIAL PRIMARY KEY,
@@ -351,6 +361,8 @@ function getReward(order) {
 
 async function saveOrders(orders, serviceId, accountIdentity) {
   let saved = 0;
+  const savedAccounts = new Set();
+  const fallbackAccount = await resolveAccount(accountIdentity);
 
   for (const order of orders) {
     const orderId =
@@ -360,6 +372,23 @@ async function saveOrders(orders, serviceId, accountIdentity) {
       order.taskId;
 
     if (!validId(orderId)) continue;
+
+    // PR Social may return the Instagram account assigned to this order.
+    // Prefer that account instead of attributing every order to the default one.
+    const apiAccount = typeof order.account === 'string'
+      ? normalizeUsername(order.account)
+      : '';
+
+    let assignedAccount = fallbackAccount;
+
+    if (apiAccount) {
+      if (!validUsername(apiAccount)) {
+        throw new Error('PR Social returned an invalid account username: ' + apiAccount);
+      }
+
+      // Do not silently save an order under the wrong account.
+      assignedAccount = await resolveAccount(apiAccount);
+    }
 
     const reward = getReward(order);
 
@@ -383,20 +412,21 @@ async function saveOrders(orders, serviceId, accountIdentity) {
       [
         String(orderId),
         String(serviceId || ''),
-        accountIdentity,
+        assignedAccount,
         reward,
         JSON.stringify(order)
       ]
     );
 
     saved++;
+    savedAccounts.add(assignedAccount);
   }
 
   console.log(
     'TASKS SAVED:',
     saved,
-    'ACCOUNT:',
-    accountIdentity
+    'ACCOUNTS:',
+    Array.from(savedAccounts).join(', ') || fallbackAccount
   );
 
   return saved;
@@ -778,9 +808,11 @@ const server = http.createServer(async (req, res) => {
 
       const task = result.rows[0];
 
+      // The saved task account is authoritative; do not override it
+      // with the app's default account when checking task completion.
       const accountIdentity = await resolveAccount(
-        body.account_identity ||
         task.account_identity ||
+        body.account_identity ||
         DEFAULT_ACCOUNT
       );
 
@@ -1117,4 +1149,4 @@ initDatabase()
 
     process.exit(1);
   });
-      
+    
