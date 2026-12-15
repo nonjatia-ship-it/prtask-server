@@ -819,7 +819,7 @@ const server = http.createServer(async (req, res) => {
       const data = await prSocial(
         `/check?order_id=${encodeURIComponent(body.order_id)}&account_identity=${encodeURIComponent(accountIdentity)}`
       );
-
+      console.log('PR SOCIAL CHECK RESPONSE:', JSON.stringify(data));
       const status = findStatus(data) || 'unknown';
 
       await updateTaskStatus(body.order_id, status);
